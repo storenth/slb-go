@@ -37,3 +37,11 @@ New connections per second, concurrent connections, throughput (Gbit/s), added l
 
 ## Not planned
 XDP/eBPF fast path, DPDK, SmartNIC/hardware offload, IPVS/Envoy/HAProxy data planes. Revisit only if real users report that the Go proxy is their bottleneck.
+
+### iperf: Target: ≥90% of direct throughput at <70% CPU on the Pi.
+```
+# On backend: iperf3 -s
+# Direct:     iperf3 -c <backend-ip> -P 8
+# Via SLB:    iperf3 -c <VIP> -P 8
+# Compare throughput, watch SLB CPU% and RSS
+```
