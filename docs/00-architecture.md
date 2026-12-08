@@ -20,6 +20,9 @@ Two layers. **The control plane (CLI, web UI, config validation, HA rendering) i
 - **Proxied connection:** one client connection plus the backend connection opened for it (2 TCP legs). Per client connection, not per backend.
 - **Service:** listeners + backend pool + affinity (see below).
 
+## Deployment scenario
+The SLB sits behind the router on the same LAN as the backends (small office or home, possibly on a Raspberry Pi). Details and router caveats: `docs/03-product-scope.md` ("Core scenario").
+
 ## Topology
 Active-Backup pair on an L2 segment (on-prem / bare metal / VLAN). The VIP is owned by the MASTER only; the BACKUP receives no client traffic until failover.
 
@@ -62,7 +65,7 @@ Note: `keepalived` (VRRP/VIP) is the HA layer. HAProxy, Envoy, IPVS and nginx ar
 | E. Orchestrate Envoy + keepalived | Mature L4 and L7; SNI-based filter-chain selection via `tls_inspector`; TCP and UDP proxying; PROXY protocol; rich stats | Verbose YAML/xDS configuration that we would have to generate and validate; heavier runtime; no VIP/failover of its own, so it still needs keepalived (or BGP/ECMP) |
 
 ## Service model and affinity
-A **service** is the unit of configuration: one or more **listeners** (protocol plus port or bounded port range), one backend pool, one balancing algorithm, one **affinity policy**. Affinity scope is the service, never a single listener, so related flows on different ports stay together (FTP control + passive data, DNS UDP + TCP, SIP + media on a bounded range).
+A **service** is the unit of configuration: one backend pool, one balancing algorithm, one **affinity policy**, and direct **listeners** (protocol plus port or bounded port range). An **SNI router** (see `docs/06-config-and-affinity.md`) maps hostnames on one listener to services that have no listener of their own. Affinity scope is the service, never a single listener, so related flows on different ports stay together (FTP control + passive data, DNS UDP + TCP).
 
 ```text
 service "ftp":
@@ -82,13 +85,14 @@ Limits of the user-space proxy: one listener socket per port, so port ranges mus
 4. **Passthrough only.** No cookie/header stickiness. SNI may be read from the ClientHello; bytes are forwarded unchanged, with a short read timeout.
 5. **Client IP visibility.** In proxy mode backends see the SLB IP unless PROXY protocol v2 is enabled (per backend, off by default). OPEN: confirm backends support it.
 6. **UDP.** Flow table with idle timeout. Flows break on failover (no replication in MVP).
-7. **Split-brain.** Unicast VRRP over a reliable path. Preempt policy: OPEN, decide before milestone 5.
+7. **Split-brain.** Unicast VRRP over a reliable path. Preempt policy: OPEN, decide before the HA milestone.
 8. **UI** talks only to the control API; the CLI has feature parity. Changes are validate, preview, apply, auto-rollback.
 9. **Not for public clouds** (VRRP and gratuitous ARP are blocked).
 
 ## ADR-001: data plane and language (DECIDED: Go)
 Context: product value is operations UX. The first plan assumed a Python proxy inherited from the initial draft, not chosen against alternatives.
 Decision: Go for CLI, daemon and later UI, in one static binary. User-space proxy (option B) behind a `DataPlane` interface. `io.Copy` between TCP conns can use `splice`, goroutines use all cores, and packaging is a single file.
+Language re-check (see docs/05, "Why Go and not C"): Go stays; C or Rust only on measured evidence, and a faster data plane would be IPVS or eBPF behind the interface, not a C rewrite.
 Consequences: IPVS (C), HAProxy (D) and Envoy (E) backends remain possible later via the interface, notably for high-throughput or UDP cases. Re-check this decision against the Milestone 6 benchmark and user interviews.
 
 ## Recommended reading
