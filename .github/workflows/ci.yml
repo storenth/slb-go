@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: ['**']
+
+# Cancel old runs when pushing quickly to the same branch
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── Stage 1: Lint ──────────────────────────────────────────────
+  lint:
+    name: Lint (gofmt, vet, golangci-lint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          if [ -n "$(gofmt -l .)" ]; then
+            echo "::error::gofmt found unformatted files:"
+            gofmt -l .
+            exit 1
+          fi
+          echo "gofmt: clean"
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+
+  # ── Stage 2: Build (cross-compile amd64 + arm64) ───────────────
+  build:
+    name: Build (linux/amd64 + linux/arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build amd64
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o dist/slb-linux-amd64 ./cmd/slb
+
+      - name: Build arm64
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o dist/slb-linux-arm64 ./cmd/slb
+
+      - name: Verify static binary
+        run: |
+          file dist/slb-linux-amd64
+          file dist/slb-linux-arm64
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: slb-binaries
+          path: dist/slb-linux-*
+          retention-days: 7
+
+  # ── Stage 3: Unit tests ────────────────────────────────────────
+  test:
+    name: Unit tests (go test -race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run all tests with race detector
+        run: go test -race -timeout 5m ./...
+
+      - name: Run proxy tests (verbose)
+        run: go test -race -v -timeout 5m -run 'TestTLSPassthroughAndRoundRobin|TestHalfCloseAndShutdownDoesNotLeak|TestIdleEnforcement|TestEjection' ./internal/proxy/... ./internal/balancer/...
+
+  # ── Stage 4: Functional smoke test ─────────────────────────────
+  smoke:
+    name: Functional smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [build, test]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install runtime deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openssl curl jq netcat-openbsd
+
+      - name: Build SLB (native amd64)
+        run: go build -o bin/slb ./cmd/slb
+
+      - name: Generate test certificates
+        run: ./scripts/gen_certs.sh
+
+      - name: Run smoke test
+        run: |
+          chmod +x scripts/smoke-test.sh
+          ./scripts/smoke-test.sh
+
+      - name: Upload SLB log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slb-smoke-log
+          path: /tmp/slb-smoke.log
+          if-no-files-found: ignore
